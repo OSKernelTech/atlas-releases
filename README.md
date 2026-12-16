@@ -11,7 +11,7 @@ Each release `u-<commit>` holds `manifest.json` and the files it lists. The sour
 | Windows x86_64 | `xpanel.exe` (desktop app), `xp.exe` (server and command line) |
 | Linux x86_64 | `xp` |
 | Linux ARM64 | `linux-aarch64-xp` |
-| macOS Apple silicon | `macos-aarch64-xp` |
+| macOS Apple silicon | `macos-aarch64-xpanel` (desktop app), `macos-aarch64-xp` (server and command line) |
 | Any | `scripts.tar.gz` (runtime scripts), `manifest.json` (signed list of all files) |
 
 A release may miss a platform for a while; it is added to the same release later.
@@ -61,7 +61,7 @@ else:
 ```
 
 Asset names are flat: a file's name is the last part of its manifest `path`, except `xp` / `xpanel` for
-platforms other than linux-x86_64, which are named `<platform>-xp`.
+platforms other than linux-x86_64, which are named `<platform>-xp` / `<platform>-xpanel`.
 
 ## Downloading in mainland China
 
