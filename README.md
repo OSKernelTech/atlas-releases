@@ -11,7 +11,7 @@ Each release `u-<commit>` holds `manifest.json` and the files it lists. The sour
 | Windows x86_64 | `xpanel.exe` (desktop app), `xp.exe` (server and command line) |
 | Linux x86_64 | `xp` |
 | Linux ARM64 | `linux-aarch64-xp` |
-| macOS Apple silicon | `Atlas-<ver>-arm64.dmg` (installer, and matching `.sha256`), `macos-aarch64-xpanel` (desktop app), `macos-aarch64-xp` (server and command line) |
+| macOS Apple silicon | `Atlas-<ver>-arm64.dmg` (installer with bundled pinned Node.js and dsh runtime, and matching `.sha256`), `macos-aarch64-xpanel` (desktop app), `macos-aarch64-xp` (server and command line) |
 | Debian / Ubuntu | `atlas_<ver>_arm64.deb`, `atlas_<ver>_amd64.deb` (and matching `.sha256` files) |
 | Any | `scripts.tar.gz` (runtime scripts), `manifest.json` (signed list of all files) |
 
