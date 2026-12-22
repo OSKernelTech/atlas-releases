@@ -24,6 +24,19 @@ When on, Atlas checks every few minutes, downloads the build for its platform, v
 against `manifest.json`, swaps it in and restarts; if the new build does not come up it goes back to the old one.
 Your data stays where it is.
 
+## Debian / Ubuntu (apt)
+
+One-time setup for automatic upgrades via `apt` from the signed flat repository:
+
+```bash
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://github.com/OSKernelTech/atlas-releases/releases/download/apt/atlas.gpg | sudo tee /etc/apt/keyrings/atlas.gpg >/dev/null
+echo "deb [signed-by=/etc/apt/keyrings/atlas.gpg] https://github.com/OSKernelTech/atlas-releases/releases/download/apt/ ./" | sudo tee /etc/apt/sources.list.d/atlas.list >/dev/null
+sudo apt update && sudo apt install atlas
+```
+
+The repository metadata (`InRelease` / `Release.gpg`) is verified against `atlas.gpg` via `signed-by=/etc/apt/keyrings/atlas.gpg`. Stored `.deb` filenames use `-` in place of `+` to avoid URL-encoding mismatches, while the package `Version:` inside each `.deb` stays intact for accurate `apt` comparisons.
+
 ## How to verify a build
 
 1. Download `manifest.json` and the file you want from the same release.
