@@ -12,6 +12,7 @@ Each release `u-<commit>` holds `manifest.json` and the files it lists. The sour
 | Linux x86_64 | `xp` |
 | Linux ARM64 | `linux-aarch64-xp` |
 | macOS Apple silicon | `macos-aarch64-xpanel` (desktop app), `macos-aarch64-xp` (server and command line) |
+| Debian / Ubuntu | `atlas_<ver>_arm64.deb`, `atlas_<ver>_amd64.deb` (and matching `.sha256` files) |
 | Any | `scripts.tar.gz` (runtime scripts), `manifest.json` (signed list of all files) |
 
 A release may miss a platform for a while; it is added to the same release later.
