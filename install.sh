@@ -13,19 +13,31 @@
 set -euo pipefail
 
 DEFAULT_APT_URL="https://github.com/OSKernelTech/atlas-releases/releases/download/apt"
+DEFAULT_PROXIES=("https://hk.gh-proxy.com/" "https://edgeone.gh-proxy.com/" "https://ghfast.top/" "https://gh-proxy.com/")
+PROBE_RANGE="0-524287"
+PROBE_MIN_BYTES=65536
+PROBE_CONNECT_TIMEOUT=4
+PROBE_MAX_TIME=8
 KEYRING_DIR="/etc/apt/keyrings"
 KEYRING_FILE="/etc/apt/keyrings/atlas.gpg"
 APT_LIST_FILE="/etc/apt/sources.list.d/atlas.list"
 UNATTENDED_CONF_FILE="/etc/apt/apt.conf.d/51unattended-upgrades-atlas"
 UPGRADE_SERVICE_FILE="/etc/systemd/system/atlas-apt-upgrade.service"
 UPGRADE_TIMER_FILE="/etc/systemd/system/atlas-apt-upgrade.timer"
+APT_INSTALL_RETRIES=10
+APT_LOCK_TIMEOUT_SEC=300
+APT_LOCK_POLL_SEC=5
 HEALTH_TIMEOUT_SEC=20
 VOICE_WAIT_TIMEOUT_SEC=900
 VOICE_POLL_INTERVAL_SEC=3
 
 APT_URL="${DEFAULT_APT_URL}"
+APT_URL_SET=0
 PROXY_PREFIX=""
 PROXY_SET=0
+NO_MIRROR_PROBE=0
+DETECTED_ARCH=""
+SELECTED_SOURCE_LABEL="direct"
 EFFECTIVE_APT_URL=""
 AUTO_UPGRADE="daily"
 VOICE_MODE="background"
@@ -65,6 +77,7 @@ Options:
                                   (default: ${DEFAULT_APT_URL})
   --proxy <prefix>                Optional GitHub download proxy prefix prepended to --apt-url
                                   (e.g. https://ghproxy.example/)
+  --no-mirror-probe               Skip 512 KB download speed probe across direct GitHub and built-in mirrors
   --auto-upgrade <daily|frequent|none>
                                   Automatic upgrade strategy (default: daily)
                                     daily    - configure unattended-upgrades (Atlas:stable)
@@ -146,10 +159,12 @@ parse_args() {
       --apt-url)
         [ $# -ge 2 ] || die "--apt-url requires a value."
         APT_URL="$2"
+        APT_URL_SET=1
         shift 2
         ;;
       --apt-url=*)
         APT_URL="${1#--apt-url=}"
+        APT_URL_SET=1
         shift
         ;;
       --proxy)
@@ -161,6 +176,10 @@ parse_args() {
       --proxy=*)
         PROXY_PREFIX="${1#--proxy=}"
         PROXY_SET=1
+        shift
+        ;;
+      --no-mirror-probe)
+        NO_MIRROR_PROBE=1
         shift
         ;;
       --auto-upgrade)
@@ -278,6 +297,166 @@ check_environment() {
       die "Unsupported Debian architecture '${arch:-unknown}': only arm64 and amd64 are supported."
       ;;
   esac
+  DETECTED_ARCH="${arch}"
+}
+
+url_host() {
+  local u="$1"
+  u="${u#https://}"
+  u="${u#http://}"
+  u="${u%%/*}"
+  printf '%s' "${u}"
+}
+
+mirror_probe_skip_reason() {
+  if [ "${PROXY_SET}" -eq 1 ]; then
+    printf 'explicit --proxy specified'
+    return 0
+  fi
+  if [ "${NO_MIRROR_PROBE}" -eq 1 ]; then
+    printf -- '--no-mirror-probe specified'
+    return 0
+  fi
+  if [ "${APT_URL_SET}" -eq 1 ] && [ "${APT_URL}" != "${DEFAULT_APT_URL}" ]; then
+    printf 'custom --apt-url specified'
+    return 0
+  fi
+  return 1
+}
+
+select_fastest_apt_source() {
+  local skip_reason=""
+  if skip_reason="$(mirror_probe_skip_reason)"; then
+    if [ "${PROXY_SET}" -eq 1 ]; then
+      SELECTED_SOURCE_LABEL="proxy ($(url_host "${PROXY_PREFIX}"))"
+    elif [ "${APT_URL_SET}" -eq 1 ] && [ "${APT_URL}" != "${DEFAULT_APT_URL}" ]; then
+      SELECTED_SOURCE_LABEL="custom ($(url_host "${APT_URL}"))"
+    else
+      SELECTED_SOURCE_LABEL="direct"
+    fi
+    say "Skipping APT mirror speed probe (${skip_reason}); using ${EFFECTIVE_APT_URL}."
+    return 0
+  fi
+
+  local labels=("direct")
+  local bases=("${APT_URL}")
+  local p proxy_norm
+  for p in "${DEFAULT_PROXIES[@]}"; do
+    proxy_norm="$(strip_trailing_slashes "${p}")"
+    labels+=("$(url_host "${proxy_norm}")")
+    bases+=("${proxy_norm}/${APT_URL}")
+  done
+
+  say "Probing APT download speed across direct GitHub and ${#DEFAULT_PROXIES[@]} built-in mirrors ..."
+
+  local packages_text="" cand_file="" probe_file="Packages" min_bytes=100
+  local i
+  for ((i = 0; i < ${#bases[@]}; i++)); do
+    packages_text="$(LC_ALL=C curl -fsSL --connect-timeout "${PROBE_CONNECT_TIMEOUT}" --max-time "${PROBE_MAX_TIME}" "${bases[i]}/Packages" </dev/null 2>/dev/null || true)"
+    [ -n "${packages_text}" ] || continue
+
+    cand_file="$(awk -v want_arch="${DETECTED_ARCH}" '
+      function flush() {
+        if (arch == want_arch && fname != "") {
+          last = fname
+        }
+        arch = ""
+        fname = ""
+      }
+      { sub(/\r$/, "") }
+      /^[[:space:]]*$/ { flush(); next }
+      /^Architecture:[[:space:]]*/ {
+        val = $0
+        sub(/^Architecture:[[:space:]]*/, "", val)
+        sub(/[[:space:]]+$/, "", val)
+        arch = val
+        next
+      }
+      /^Filename:[[:space:]]*/ {
+        val = $0
+        sub(/^Filename:[[:space:]]*/, "", val)
+        sub(/[[:space:]]+$/, "", val)
+        fname = val
+        next
+      }
+      END {
+        flush()
+        if (last != "") print last
+      }
+    ' <<<"${packages_text}" 2>/dev/null || true)"
+    if [[ "${cand_file}" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*\.deb$ ]] && [[ "${cand_file}" != *".."* ]]; then
+      probe_file="${cand_file}"
+      min_bytes="${PROBE_MIN_BYTES}"
+      break
+    fi
+    if grep -Eq '^Package:[[:space:]]' <<<"${packages_text}"; then
+      probe_file="Packages"
+      min_bytes=100
+      break
+    fi
+  done
+
+  local best_speed_bps=0 best_url="" best_label=""
+  local label base probe_out code bytes speed_raw speed_bps speed_kbs inrelease_out inrelease_code inrelease_body
+  for ((i = 0; i < ${#bases[@]}; i++)); do
+    label="${labels[i]}"
+    base="${bases[i]}"
+    code=""
+    bytes=""
+    speed_raw=""
+    speed_bps=0
+    speed_kbs=0
+    inrelease_out=""
+    inrelease_code=""
+    inrelease_body=""
+
+    probe_out="$(LC_ALL=C curl -sSL --connect-timeout "${PROBE_CONNECT_TIMEOUT}" --max-time "${PROBE_MAX_TIME}" -r "${PROBE_RANGE}" -o /dev/null -w '%{http_code} %{size_download} %{speed_download}' "${base}/${probe_file}" </dev/null 2>/dev/null || true)"
+    read -r code bytes speed_raw _ <<<"${probe_out}" || true
+    case "${bytes}" in
+      ''|*[!0-9]*) bytes=0 ;;
+    esac
+    bytes=$((10#${bytes}))
+    speed_bps="${speed_raw%%[.,]*}"
+    case "${speed_bps}" in
+      ''|*[!0-9]*) speed_bps=0 ;;
+    esac
+    speed_bps=$((10#${speed_bps}))
+
+    if { [ "${code}" = "206" ] || [ "${code}" = "200" ]; } \
+      && [ "${bytes}" -ge "${min_bytes}" ] \
+      && [ "${speed_bps}" -gt 0 ]; then
+      inrelease_out="$(LC_ALL=C curl -sSL --connect-timeout "${PROBE_CONNECT_TIMEOUT}" --max-time 6 -w $'\n%{http_code}' "${base}/InRelease" </dev/null 2>/dev/null || true)"
+      inrelease_code="${inrelease_out##*$'\n'}"
+      inrelease_body="${inrelease_out%$'\n'*}"
+      speed_kbs=$((speed_bps / 1024))
+      if [ "${inrelease_code}" = "200" ] && grep -Fq -- '-----BEGIN PGP SIGNED MESSAGE-----' <<<"${inrelease_body}"; then
+        say "  ${label} => ${speed_kbs} KB/s (ok)"
+        if [ "${speed_bps}" -gt "${best_speed_bps}" ]; then
+          best_speed_bps="${speed_bps}"
+          best_url="${base}"
+          best_label="${label}"
+        fi
+      elif [ "${inrelease_code}" = "200" ]; then
+        say "  ${label} => ${speed_kbs} KB/s (skipped: InRelease missing PGP signature)"
+      else
+        say "  ${label} => ${speed_kbs} KB/s (skipped: InRelease HTTP ${inrelease_code:-000})"
+      fi
+    elif [ "${code}" = "206" ] || [ "${code}" = "200" ]; then
+      say "  ${label} => 0 KB/s (incomplete: ${bytes} bytes)"
+    else
+      say "  ${label} => 0 KB/s (failed/timeout)"
+    fi
+  done
+
+  if [ "${best_speed_bps}" -gt 0 ]; then
+    EFFECTIVE_APT_URL="${best_url}"
+    SELECTED_SOURCE_LABEL="${best_label}"
+    say "Selected fastest APT source: ${best_label} ($((best_speed_bps / 1024)) KB/s)"
+  else
+    EFFECTIVE_APT_URL="${APT_URL}"
+    SELECTED_SOURCE_LABEL="direct"
+    warn "All APT source speed probes failed; falling back to ${APT_URL}."
+  fi
 }
 
 json_bool_field() {
@@ -330,18 +509,25 @@ except Exception:
 
 print_dry_run() {
   local list_line="deb [signed-by=${KEYRING_FILE}] ${EFFECTIVE_APT_URL} ./"
+  local skip_reason=""
   detect_target_user
 
   say "Dry run - no changes will be made to the system."
   say ""
+  if skip_reason="$(mirror_probe_skip_reason)"; then
+    say "0. Mirror speed probe: Skip (${skip_reason})"
+  else
+    say "0. Mirror speed probe: Probe direct GitHub and ${#DEFAULT_PROXIES[@]} built-in mirrors (first 512 KB)"
+  fi
   say "1. APT signing key:"
   say "   Download: ${EFFECTIVE_APT_URL}/atlas.gpg"
   say "   Install:  ${KEYRING_FILE} (mode 0644)"
   say "2. APT source list (${APT_LIST_FILE}):"
   say "   ${list_line}"
   say "3. Scoped APT install:"
-  say "   apt-get update -o Dir::Etc::sourcelist=sources.list.d/atlas.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0"
-  say "   apt-get install -y atlas"
+  say "   apt-get update -o Dir::Etc::sourcelist=sources.list.d/atlas.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o Acquire::Retries=3 -o Acquire::http::No-Cache=true -o Acquire::https::No-Cache=true"
+  say "   apt-get install -y atlas -o Acquire::Retries=${APT_INSTALL_RETRIES} -o DPkg::Lock::Timeout=${APT_LOCK_TIMEOUT_SEC}"
+  say "   If that fails: full apt-get update, then retry the install once"
   say "4. Auto-upgrade (${AUTO_UPGRADE}):"
   case "${AUTO_UPGRADE}" in
     daily)
@@ -389,7 +575,7 @@ install_apt_repo() {
   key_tmp="${TMP_DIR}/atlas.gpg"
 
   say "Downloading APT signing key from ${key_url} ..."
-  curl -fsSL --connect-timeout 15 --max-time 60 -o "${key_tmp}" "${key_url}" </dev/null \
+  curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 60 -o "${key_tmp}" "${key_url}" </dev/null \
     || die "Failed to download APT signing key from ${key_url}"
 
   if [ ! -s "${key_tmp}" ]; then
@@ -404,17 +590,56 @@ install_apt_repo() {
   printf '%s\n' "${list_line}" | as_root tee "${APT_LIST_FILE}" >/dev/null
 }
 
+# apt-get has no built-in wait for the package lists lock, which background system updates hold.
+apt_update_waiting() {
+  local err_file="${TMP_DIR}/apt-update.err"
+  local start_sec="${SECONDS}" announced=0
+
+  while true; do
+    if as_root env LC_ALL=C apt-get update "$@" </dev/null 2>"${err_file}"; then
+      cat "${err_file}" >&2
+      return 0
+    fi
+    if ! grep -Fq 'Could not get lock' "${err_file}" \
+      || [ $((SECONDS - start_sec)) -ge "${APT_LOCK_TIMEOUT_SEC}" ]; then
+      cat "${err_file}" >&2
+      return 1
+    fi
+    if [ "${announced}" -eq 0 ]; then
+      say "Another package update is running; waiting up to ${APT_LOCK_TIMEOUT_SEC}s for it to finish ..."
+      announced=1
+    fi
+    sleep "${APT_LOCK_POLL_SEC}"
+  done
+}
+
+apt_install_atlas() {
+  as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y atlas \
+    -o "Acquire::Retries=${APT_INSTALL_RETRIES}" -o "DPkg::Lock::Timeout=${APT_LOCK_TIMEOUT_SEC}" </dev/null
+}
+
 install_atlas_package() {
   say "Updating Atlas APT index ..."
-  as_root apt-get update \
+  apt_update_waiting \
     -o Dir::Etc::sourcelist=sources.list.d/atlas.list \
     -o Dir::Etc::sourceparts=- \
-    -o APT::Get::List-Cleanup=0 </dev/null
+    -o APT::Get::List-Cleanup=0 \
+    -o Acquire::Retries=3 \
+    -o Acquire::http::No-Cache=true \
+    -o Acquire::https::No-Cache=true \
+    || die "Failed to update the Atlas APT index. Check the apt errors above, then re-run this installer."
 
   say "Installing atlas package ..."
-  if ! as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y atlas </dev/null; then
-    die "Failed to install atlas package. If base distro APT indexes are stale, try: sudo apt-get update && sudo apt-get install -y atlas"
+  if apt_install_atlas; then
+    return 0
   fi
+
+  # A fresh system may have empty or stale distro indexes, so dependencies cannot be resolved yet.
+  say "First attempt failed; refreshing the system package lists and trying once more ..."
+  apt_update_waiting -o Acquire::Retries=3 \
+    || warn "Refreshing the system package lists reported errors; trying the install anyway."
+  apt_install_atlas \
+    || die "Failed to install atlas package. Check the apt errors above, then re-run this installer."
 }
 
 configure_auto_upgrade() {
@@ -447,8 +672,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 Environment=DEBIAN_FRONTEND=noninteractive
-ExecStart=/usr/bin/apt-get update -o Dir::Etc::sourcelist=sources.list.d/atlas.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
-ExecStart=/usr/bin/apt-get install -y --only-upgrade atlas
+ExecStart=/usr/bin/apt-get update -o Dir::Etc::sourcelist=sources.list.d/atlas.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0 -o Acquire::Retries=3 -o Acquire::http::No-Cache=true -o Acquire::https::No-Cache=true
+ExecStart=/usr/bin/apt-get install -y --only-upgrade atlas -o Acquire::Retries=3
 EOF
       cat <<'EOF' | as_root tee "${UPGRADE_TIMER_FILE}" >/dev/null
 [Unit]
@@ -607,6 +832,7 @@ print_summary() {
   say "Atlas installation summary"
   say "  Version:      ${version}"
   say "  APT URL:      ${EFFECTIVE_APT_URL}"
+  say "  APT source:   ${SELECTED_SOURCE_LABEL}"
   say "  Auto-upgrade: ${AUTO_UPGRADE}"
   say "  Voice model:  ${VOICE_SUMMARY}"
   say "  Web UI:       http://127.0.0.1:${PORT}/device"
@@ -622,6 +848,7 @@ main() {
 
   check_environment
   detect_target_user
+  select_fastest_apt_source
   install_apt_repo
   install_atlas_package
   configure_auto_upgrade
